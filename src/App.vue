@@ -28,6 +28,8 @@ import {
   X,
 } from "lucide-vue-next";
 import { shareBackup } from "./backup";
+import BackupPasswordDialog from "./components/BackupPasswordDialog.vue";
+import { encryptBackup, unlockBackup } from "./shared/otp/backup-crypto";
 import brandLogo from "./assets/farfarfun.png";
 import { readData, writeData } from "./storage";
 import {
@@ -40,6 +42,7 @@ import {
 } from "./shared/otp/core";
 import { isValidSecret } from "./shared/otp/base32";
 import {
+  clearKeyCache,
   counterFor,
   formatCode,
   generateOtp,
@@ -82,6 +85,7 @@ const links = ref<AppState>(emptyLinks());
 const query = ref("");
 const linkView = ref("all");
 const sheet = ref<"otp" | "link" | "data" | "open" | null>(null);
+const passwordDialog = ref<InstanceType<typeof BackupPasswordDialog>>();
 const fileInput = ref<HTMLInputElement | null>(null);
 const qrInput = ref<HTMLInputElement | null>(null);
 const galleryInput = ref<HTMLInputElement | null>(null);
@@ -481,13 +485,19 @@ function onVisibilityChange() {
 
 async function importSelected(event: Event) {
   const file = (event.target as HTMLInputElement).files?.[0];
-  if (!file) return;
+  if (!file || busy.value) return;
+  const target = importTarget.value;
   busy.value = true;
+  sheetError.value = "";
   try {
     if (file.size > 20 * 1024 * 1024) throw new Error("备份文件不能超过 20MB");
     const raw = JSON.parse(await file.text());
-    if (importTarget.value === "otp") {
-      const { state, dropped } = prepareOtp(raw);
+    if (target === "otp") {
+      const decoded = await unlockBackup(raw, "funotp", mode => passwordDialog.value!.ask(mode));
+      if (decoded === undefined) return;
+      const { state, dropped } = prepareOtp(decoded);
+      if (!state.accounts.length && (dropped || otpBlocked.value || otp.value.accounts.length))
+        throw new Error("备份中没有有效账号，已停止覆盖");
       if (
         !confirm(
           `用备份中的 ${state.accounts.length} 个 OTP 账号替换手机现有数据？${dropped ? `另有 ${dropped} 条无效账号会被跳过。` : ""}`,
@@ -496,6 +506,9 @@ async function importSelected(event: Event) {
         return;
       await writeData("funotp-state-v1", state);
       otpBlocked.value = "";
+      clearKeyCache();
+      codes.value = {};
+      codeCounters.clear();
       otp.value = state;
       await refreshCodes(true);
       message.value = dropped
@@ -503,6 +516,8 @@ async function importSelected(event: Event) {
         : "OTP 备份已导入";
     } else {
       const { state, dropped } = prepareLinks(raw);
+      if (!state.bookmarks.length && (dropped || linkBlocked.value || links.value.bookmarks.length))
+        throw new Error("备份中没有有效收藏，已停止覆盖");
       if (
         !confirm(
           `用备份中的 ${state.bookmarks.length} 条收藏替换手机现有数据？${dropped ? `另有 ${dropped} 条无效网址会被跳过。` : ""}`,
@@ -530,22 +545,25 @@ async function exportData() {
   const blocked = target === "otp" ? otpBlocked.value : linkBlocked.value;
   if (blocked)
     return alertError(new Error("当前数据无法读取，不能导出空白备份"));
-  if (
-    !confirm(
-      target === "otp"
-        ? "备份包含明文 OTP 密钥，确认导出？"
-        : "备份包含网址和笔记，确认导出？",
-    )
-  )
-    return;
+  if (busy.value) return;
+  busy.value = true;
+  sheetError.value = "";
   try {
+    const password = target === "otp" ? await passwordDialog.value!.ask("save") : "";
+    if (password === null) return;
+    if (!password && !confirm(target === "otp"
+      ? "备份包含明文 OTP 密钥，拿到文件的人可以生成验证码。确认导出？"
+      : "备份包含明文网址和笔记，确认导出？")) return;
     const name = `${target === "otp" ? "funotp" : "funlink"}-${new Date().toISOString().slice(0, 10)}.json`;
-    await shareBackup(
-      name,
-      JSON.stringify(target === "otp" ? otp.value : links.value, null, 2),
-    );
+    const text = JSON.stringify(target === "otp" ? otp.value : links.value, null, 2);
+    const content = password ? await encryptBackup(text, password, "funotp") : text;
+    if (new Blob([content]).size > 20 * 1024 * 1024)
+      throw new Error("备份超过手机可导入的 20MB 上限");
+    await shareBackup(name, content);
   } catch (error) {
     alertError(error);
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -555,6 +573,7 @@ onMounted(async () => {
   if (Capacitor.isNativePlatform()) {
     try {
       backHandler = await NativeApp.addListener("backButton", () => {
+        if (passwordDialog.value?.cancel()) return;
         if (sheet.value) return dismissSheet();
         if (tab.value === "links") {
           tab.value = "otp";
@@ -613,6 +632,7 @@ onUnmounted(() => {
 
 <template>
   <div class="app-shell">
+    <BackupPasswordDialog ref="passwordDialog" />
     <header class="topbar">
       <div class="brand">
         <img class="brand-logo" :src="brandLogo" alt="" /><span>FunMobile</span>
@@ -1118,12 +1138,14 @@ onUnmounted(() => {
             <div class="segmented">
               <button
                 :class="{ selected: importTarget === 'otp' }"
+                :disabled="busy"
                 :aria-pressed="importTarget === 'otp'"
                 @click="importTarget = 'otp'"
               >
                 OTP</button
               ><button
                 :class="{ selected: importTarget === 'links' }"
+                :disabled="busy"
                 :aria-pressed="importTarget === 'links'"
                 @click="importTarget = 'links'"
               >
@@ -1157,7 +1179,7 @@ onUnmounted(() => {
             >
               <FileDown :size="20" /><span
                 ><strong>导出备份</strong
-                ><small>通过 Android 分享面板保存文件</small></span
+                ><small>{{ importTarget === 'otp' ? '可设置备份密码，再通过 Android 分享保存' : '通过 Android 分享保存明文网址和笔记' }}</small></span
               ><ExternalLink :size="18" />
             </button>
             <p

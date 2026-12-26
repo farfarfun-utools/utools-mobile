@@ -3,8 +3,13 @@ name: Android
 on:
   push:
     branches: [master]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing vX.Y.Z tag to publish from master (leave empty for a test build)
+        type: string
 
 permissions:
   contents: read
@@ -12,8 +17,37 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.source.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select the tagged source for a release
+        id: source
+        env:
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
+            tag=$GITHUB_REF_NAME
+          elif [[ -n "$REQUESTED_TAG" ]]; then
+            [[ "$GITHUB_REF" == refs/heads/master ]]
+            tag=$REQUESTED_TAG
+          else
+            exit 0
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            git fetch --depth=1 origin "refs/tags/$tag"
+            git checkout --detach FETCH_HEAD
+            # v0.1.1 predates the unified build entry point.
+            if [[ "$tag" == v0.1.1 && ! -f build.sh ]]; then
+              git show "$GITHUB_SHA:build.sh" > build.sh
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: pnpm/action-setup@v4
         with:
           version: 12.10.1
@@ -21,14 +55,60 @@ jobs:
         with:
           node-version: '22'
           cache: pnpm
+      - name: Match the tag, package and Android versions
+        if: steps.source.outputs.tag != ''
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          test "v$(node -p 'require("./package.json").version')" = "$TAG"
+          grep -Fq "versionName \"${TAG#v}\"" android/app/build.gradle
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
       - uses: android-actions/setup-android@v4
       - run: RUN_ANDROID=1 sh build.sh
+      - name: Verify APK signature and version
+        env:
+          TAG: ${{ steps.source.outputs.tag }}
+        run: |
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner -printf '%h\n' | sort -V | tail -1)
+          "$tools/apksigner" verify "$apk"
+          version=$(node -p 'require("./package.json").version')
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='fun.farfar.utoolsmobile'" "$RUNNER_TEMP/badging" | grep -F "versionName='$version'"
+          [[ -z "$TAG" || "$TAG" == "v$version" ]]
       - uses: actions/upload-artifact@v4
         with:
           name: funmobile-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+  release:
+    needs: build
+    if: needs.build.outputs.tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: funmobile-debug-apk
+      - name: Publish debug APK and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)" = "$COMMIT"
+          apk="FunMobile-$TAG-debug.apk"
+          mv app-debug.apk "$apk"
+          sha256sum "$apk" > SHA256SUMS
+          notes="Android 测试版，使用调试签名。签名变化时需要卸载重装，请先将 OTP 和收藏夹分别备份到应用外并确认可读。"
+          if [[ "$TAG" == v0.1.1 ]]; then
+            notes+=" 此版本只支持明文 JSON 备份，OTP 备份含完整密钥，请妥善保管。"
+          fi
+          gh release create "$TAG" "$apk" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "FunMobile $TAG (Android debug)" \
+            --notes "$notes"
