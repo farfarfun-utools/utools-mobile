@@ -1,11 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { prepareState as prepareOtp } from "../src/shared/otp/state";
+import { unlockBackup } from "../src/shared/otp/backup-crypto";
 import { generateOtp, normalizePeriod } from "../src/shared/otp/otp";
 import { parseOtpauthUri } from "../src/shared/otp/otpauth";
 import { prepareState as prepareLinks } from "../src/shared/link/state";
 import { urlsOf } from "../src/shared/link/core";
 
 describe("desktop backup compatibility", () => {
+  it("unlocks a password-protected FunOTP desktop export before import", async () => {
+    const file = {
+      encryptedBackup: 1,
+      product: "funotp",
+      salt: "L6ppVwrlSX5WHd596gKRhw==",
+      iv: "YeeJFoCQq4x/E8UB",
+      data: "jV6xe1t6OPoRCdHd4/kdl7CTb81Qq8avIcOLOGk3fLfsEQSd9e4UiXjkBRwGBxmjCrc0DYXnU9FxaQchWYDi8MHOxZm+bezYJq86oKhzgiLpU2KO12h4TW6uAMgkLBsvFfG2",
+    };
+    const decoded = await unlockBackup(file, "funotp", async () => "example backup passphrase");
+    expect(prepareOtp(decoded).state.accounts[0].name).toBe("alice");
+    await expect(unlockBackup(file, "funotp", async () => "wrong")).rejects.toThrow();
+  });
+
   it("reads a FunOTP backup and computes the RFC 4226 sample", async () => {
     const account = parseOtpauthUri(
       "otpauth://hotp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0",
